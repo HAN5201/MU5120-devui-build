@@ -94,6 +94,9 @@ static int download_once(double secs, double *mbps_out, double *peak_out)
     unsigned long win = 0;
     double sum = 0.0;
     int wins = 0;
+    int dbg = getenv("BST_DEBUG") != NULL;
+    char first[512];
+    size_t first_n = 0;
     for (;;) {
         double tn = now_s();
         if (tn - t0 >= secs) break;
@@ -104,7 +107,14 @@ static int download_once(double secs, double *mbps_out, double *peak_out)
         if (select(fd + 1, &rf, NULL, NULL, &tv) <= 0)
             continue;
         ssize_t r = recv(fd, buf, sizeof buf, 0);
+        if (dbg) fprintf(stderr, "dbg recv=%zd in_body=%d header=%zu\n", r, in_body, header);
         if (r <= 0) break;
+        if (!in_body && first_n < sizeof first) {
+            size_t c = (size_t)r < sizeof first - first_n ? (size_t)r : sizeof first - first_n;
+            memcpy(first + first_n, buf, c);
+            first_n += c;
+            if (first_n >= sizeof first) first_n = sizeof first - 1;
+        }
         size_t chunk = (size_t)r;
         if (!in_body) {
             if (header + chunk <= sizeof buf) {
@@ -133,6 +143,19 @@ static int download_once(double secs, double *mbps_out, double *peak_out)
         }
     }
     close(fd);
+    if (dbg) {
+        first[first_n] = 0;
+        fprintf(stderr, "dbg first=%s\n", first);
+        fprintf(stderr, "dbg total=%zu wins=%d\n", total, wins);
+    }
+    if (wins == 0 && total > 0) {
+        double el = now_s() - t0;
+        if (el < 0.001) el = 0.001;
+        double m = (double)total * 8.0 / 1e6 / el;
+        *mbps_out = m;
+        *peak_out = m;
+        return 0;
+    }
     *mbps_out = wins ? sum / wins : 0.0;
     *peak_out = peak;
     return total > 0 || wins > 0 ? 0 : -1;
