@@ -110,6 +110,184 @@ static void ml1_lte_power(int code, const unsigned char *b, size_t len)
     pthread_mutex_unlock(&g_ml1_mu);
 }
 
+/* ---- NR ML1 (5G) decoders, ported from kano web/ml1.js ---- */
+struct ml1_nr {
+    int valid;
+    char mcs[24], mod[16], layers[16], dl_rb[24], dl_grants[24];
+    char ul_rb[24], ul_grants[24], bler[24], mimo[32];
+    char pusch[40], pucch[40];
+};
+static struct ml1_nr g_ml1nr;
+
+static int ml1_nr_time(const unsigned char *b, size_t len, size_t o, int *sfn, int *slot)
+{
+    if (o + 4 > len) return 0;
+    int numerology = b[o + 1] & 15;
+    int sl = b[o];
+    if (numerology > 1 || sl >= (10 << numerology)) return 0;
+    *slot = sl;
+    *sfn = (int)(ml1_u16(b + o + 2) & 1023);
+    return 1;
+}
+
+static int ml1_mac(const unsigned char *b, size_t len, unsigned long version)
+{
+    if (len < 8 || ml1_u32(b) != version) return 0;
+    return (b[4] == 0 && ml1_u16(b + 5) == 0) ||
+           (b[4] == 0xcc && ml1_u16(b + 5) == 0xcccc);
+}
+
+/* 0xB887 NR PDSCH status -> MCS / modulation / DL RB / layers / RX chains */
+static void ml1_nr_pdsch_status(const unsigned char *b, size_t len)
+{
+    static const unsigned short sizes[] = {36, 56, 64, 84, 92, 112, 120, 132, 140, 148, 176, 204};
+    int oklen = 0;
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++)
+        if (len == sizes[i]) oklen = 1;
+    if (!oklen || !ml1_mac(b, len, 0x30003)) return;
+    int count = b[7];
+    if (count < 1 || count > 7) return;
+    size_t o = 8;
+    int seen = 0, mcs = 0, rb = 0, layers = 0, modc = 0, rx = 0;
+    for (int i = 0; i < count; i++) {
+        int sfn, slot;
+        if (o + 8 > len || !ml1_nr_time(b, len, o, &sfn, &slot)) return;
+        int n = b[o + 4];
+        if (n < 1 || n > 2 || o + 8 + (size_t)n * 20 > len) return;
+        for (int j = 0; j < n; j++) {
+            size_t p = o + 8 + (size_t)j * 20;
+            unsigned long cell = ml1_u32(b + p + 4);
+            int pci = (int)(cell & 1023);
+            unsigned long arfcn = cell >> 10;
+            int rbv = (int)(ml1_u16(b + p + 12) & 511);
+            if (pci > 1007 || arfcn > 3279165 || rbv < 1 || rbv > 275) return;
+            mcs = (b[p + 11] >> 2) & 31;
+            modc = b[p + 18] & 15;
+            rb = rbv;
+            layers = (int)(((ml1_u16(b + p + 14) >> 13) & 3) + 1);
+            int rc = b[p + 18] >> 6;
+            rx = rc == 1 ? 2 : rc == 3 ? 4 : 0;
+            seen = 1;
+        }
+        o += 8 + (size_t)n * 20;
+    }
+    if (!seen) return;
+    pthread_mutex_lock(&g_ml1_mu);
+    snprintf(g_ml1nr.mcs, sizeof g_ml1nr.mcs, "%d", mcs);
+    snprintf(g_ml1nr.mod, sizeof g_ml1nr.mod, "%s",
+             modc == 1 ? "QPSK" : modc == 5 ? "16QAM" : modc == 9 ? "64QAM" : "-");
+    snprintf(g_ml1nr.dl_rb, sizeof g_ml1nr.dl_rb, "%d", rb);
+    snprintf(g_ml1nr.layers, sizeof g_ml1nr.layers, "%d", layers);
+    if (rx) snprintf(g_ml1nr.mimo, sizeof g_ml1nr.mimo, "%dR", rx);
+    g_ml1nr.valid = 1;
+    pthread_mutex_unlock(&g_ml1_mu);
+}
+
+/* 0xB888 NR PDSCH cumulative statistics -> BLER + decoded TB count */
+static void ml1_nr_pdsch_stats(const unsigned char *b, size_t len)
+{
+    int count;
+    if (len == 92 && ml1_u32(b + 4) == 0x1000000 && b[11] == 0x10 &&
+        ml1_u32(b + 12) == 1 && ml1_u32(b + 16) == 0)
+        count = 1;
+    else if (len == 380 && ml1_u32(b + 4) == 0x1cccccc && b[11] == 0x50 &&
+             ml1_u32(b + 12) == 0xcccccccd && ml1_u32(b + 16) == 0xcccccccc)
+        count = 5;
+    else
+        return;
+    if (ml1_u32(b) != 0x30000 || (b[8] & 15) != 0 || len != (size_t)(20 + count * 72)) return;
+    unsigned long long decoded = 0, fail = 0;
+    for (int i = 0; i < count; i++) {
+        size_t o = 20 + (size_t)i * 72;
+        unsigned long d = ml1_u32(b + o + 8);
+        unsigned long cp = ml1_u32(b + o + 12);
+        unsigned long cf = ml1_u32(b + o + 16);
+        if (cp + cf != d) return;
+        decoded += d;
+        fail += cf;
+    }
+    if (!decoded) return;
+    pthread_mutex_lock(&g_ml1_mu);
+    snprintf(g_ml1nr.bler, sizeof g_ml1nr.bler, "%.2f%%", 100.0 * (double)fail / (double)decoded);
+    snprintf(g_ml1nr.dl_grants, sizeof g_ml1nr.dl_grants, "%llu TB", decoded);
+    g_ml1nr.valid = 1;
+    pthread_mutex_unlock(&g_ml1_mu);
+}
+
+/* 0xB883 NR UL schedule -> PUSCH RB / grant count */
+static void ml1_nr_ul_sched(const unsigned char *b, size_t len)
+{
+    static const unsigned short sizes[] = {40, 52, 68, 96, 112, 128, 140, 156, 172,
+                                           184, 188, 200, 216, 228, 232, 244, 260};
+    int oklen = 0;
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++)
+        if (len == sizes[i]) oklen = 1;
+    if (!oklen || !ml1_mac(b, len, 0x3000f)) return;
+    int n = b[7];
+    if (n < 1 || n > 5) return;
+    size_t o = 8;
+    int rows = 0, rb = 0;
+    for (int i = 0; i < n; i++) {
+        if (o + 24 > len || (ml1_u32(b + o) >> 26) != 1) return;
+        int sfn, slot;
+        if (!ml1_nr_time(b, len, o, &sfn, &slot)) return;
+        int kind = b[o + 5] & 15;
+        int size = kind == 1 ? 36 : kind == 2 ? 20 : kind == 4 ? 20 : kind == 8 ? 8 : 0;
+        if (!size || o + 24 + (size_t)size > len) return;
+        if ((b[o + 4] & 15) != 0 || ml1_u32(b + o + 20) != 0x7c000) return;
+        if (kind == 1) {
+            unsigned long word = ml1_u32(b + o + 24);
+            int rbStart = (int)(word >> 23);
+            int rbv = b[o + 28];
+            if (rbv < 1 || rbv > 255 || rbStart + rbv > 275) return;
+            rb = rbv;
+        }
+        rows++;
+        o += 24 + (size_t)size;
+    }
+    if (!rows) return;
+    pthread_mutex_lock(&g_ml1_mu);
+    if (rb) snprintf(g_ml1nr.ul_rb, sizeof g_ml1nr.ul_rb, "%d", rb);
+    snprintf(g_ml1nr.ul_grants, sizeof g_ml1nr.ul_grants, "%d", rows);
+    g_ml1nr.valid = 1;
+    pthread_mutex_unlock(&g_ml1_mu);
+}
+
+/* 0xB884 NR power control -> requested PUSCH / PUCCH power */
+static void ml1_nr_power(const unsigned char *b, size_t len)
+{
+    static const unsigned short sizes[] = {40, 72, 104, 136};
+    int oklen = 0;
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++)
+        if (len == sizes[i]) oklen = 1;
+    if (!oklen || !ml1_mac(b, len, 0x30003)) return;
+    int n = b[7];
+    if (n < 1 || n > 4 || len != (size_t)(8 + n * 32)) return;
+    int have_pusch = 0, have_pucch = 0;
+    double pusch = 0, pucch = 0;
+    for (int i = 0; i < n; i++) {
+        size_t o = 8 + (size_t)i * 32;
+        int sfn, slot;
+        if (!ml1_nr_time(b, len, o, &sfn, &slot)) return;
+        unsigned long w = ml1_u32(b + o);
+        int ch = (int)((w >> 4) & 15);
+        int req = (int)((w >> 8) & 4095);
+        req = (req << 20) >> 20;
+        int lim = (int)((ml1_u32(b + o + 4) >> 12) & 4095);
+        lim = (lim << 20) >> 20;
+        double reqdbm = req / 10.0, limdbm = lim / 10.0;
+        if (w & 15) return;
+        if (reqdbm < -100 || reqdbm > 100 || limdbm < -50 || limdbm > 35) return;
+        if (ch == 4) { pusch = reqdbm; have_pusch = 1; }
+        else if (ch == 5) { pucch = reqdbm; have_pucch = 1; }
+    }
+    pthread_mutex_lock(&g_ml1_mu);
+    if (have_pusch) snprintf(g_ml1nr.pusch, sizeof g_ml1nr.pusch, "%.1f dBm", pusch);
+    if (have_pucch) snprintf(g_ml1nr.pucch, sizeof g_ml1nr.pucch, "%.1f dBm", pucch);
+    g_ml1nr.valid = 1;
+    pthread_mutex_unlock(&g_ml1_mu);
+}
+
 static void *ml1_reader(void *arg)
 {
     (void)arg;
@@ -150,6 +328,10 @@ static void *ml1_reader(void *arg)
                 if (code == 0xB173) ml1_lte_pdsch(pkt + 12, (size_t)len - 12);
                 else if (code == 0xB16E || code == 0xB16F)
                     ml1_lte_power((int)code, pkt + 12, (size_t)len - 12);
+                else if (code == 0xB887) ml1_nr_pdsch_status(pkt + 12, (size_t)len - 12);
+                else if (code == 0xB888) ml1_nr_pdsch_stats(pkt + 12, (size_t)len - 12);
+                else if (code == 0xB883) ml1_nr_ul_sched(pkt + 12, (size_t)len - 12);
+                else if (code == 0xB884) ml1_nr_power(pkt + 12, (size_t)len - 12);
             }
         closed:
             if (fd >= 0) close(fd);
@@ -173,8 +355,8 @@ static int ml1_fallback_fill(struct signal_bundle *b)
         }
     }
     pthread_mutex_lock(&g_ml1_mu);
-    int valid = g_ml1.valid;
-    if (valid) {
+    int valid = g_ml1.valid || g_ml1nr.valid;
+    if (g_ml1.valid) {
         snprintf(b->lte_mcs, sizeof b->lte_mcs, "%s", g_ml1.mcs);
         snprintf(b->lte_modulation, sizeof b->lte_modulation, "%s", g_ml1.mod);
         snprintf(b->lte_rb, sizeof b->lte_rb, "%s", g_ml1.rb);
@@ -183,6 +365,20 @@ static int ml1_fallback_fill(struct signal_bundle *b)
         if (g_ml1.pusch[0]) snprintf(b->lte_pusch, sizeof b->lte_pusch, "%s", g_ml1.pusch);
         if (g_ml1.pucch[0]) snprintf(b->lte_pucch, sizeof b->lte_pucch, "%s", g_ml1.pucch);
         snprintf(b->cell_key, sizeof b->cell_key, "lte-ml1");
+    }
+    if (g_ml1nr.valid) {
+        if (g_ml1nr.mcs[0]) snprintf(b->nr_mcs, sizeof b->nr_mcs, "%s", g_ml1nr.mcs);
+        if (g_ml1nr.mod[0]) snprintf(b->nr_modulation, sizeof b->nr_modulation, "%s", g_ml1nr.mod);
+        if (g_ml1nr.layers[0]) snprintf(b->nr_layers, sizeof b->nr_layers, "%s", g_ml1nr.layers);
+        if (g_ml1nr.dl_rb[0]) snprintf(b->nr_dl_rb, sizeof b->nr_dl_rb, "%s", g_ml1nr.dl_rb);
+        if (g_ml1nr.dl_grants[0]) snprintf(b->nr_dl_grants, sizeof b->nr_dl_grants, "%s", g_ml1nr.dl_grants);
+        if (g_ml1nr.ul_rb[0]) snprintf(b->nr_ul_rb, sizeof b->nr_ul_rb, "%s", g_ml1nr.ul_rb);
+        if (g_ml1nr.ul_grants[0]) snprintf(b->nr_ul_grants, sizeof b->nr_ul_grants, "%s", g_ml1nr.ul_grants);
+        if (g_ml1nr.bler[0]) snprintf(b->nr_bler, sizeof b->nr_bler, "%s", g_ml1nr.bler);
+        if (g_ml1nr.mimo[0]) snprintf(b->nr_mimo, sizeof b->nr_mimo, "%s", g_ml1nr.mimo);
+        if (g_ml1nr.pusch[0]) snprintf(b->nr_pusch, sizeof b->nr_pusch, "%s", g_ml1nr.pusch);
+        if (g_ml1nr.pucch[0]) snprintf(b->nr_pucch, sizeof b->nr_pucch, "%s", g_ml1nr.pucch);
+        if (!g_ml1.valid) snprintf(b->cell_key, sizeof b->cell_key, "nr-ml1");
     }
     pthread_mutex_unlock(&g_ml1_mu);
     return valid;
