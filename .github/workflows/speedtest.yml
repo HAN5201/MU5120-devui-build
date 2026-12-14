@@ -1,0 +1,45 @@
+name: speedtest-armv7
+
+# Build the minimal better-speedtest replacement (plain-HTTP speed test) for the
+# ZTE U50 Pro (armv7l musl). DevUI expects it at
+# /data/plugins/better-speedtest/better-speedtest and reads JSON lines from it.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "tools/speedtest/**"
+      - ".github/workflows/speedtest.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig 0.14.0
+        run: |
+          curl -fsSL -o zig.tar.xz "https://ziglang.org/download/0.14.0/zig-linux-x86_64-0.14.0.tar.xz"
+          tar -xJf zig.tar.xz
+          echo "ZIG=$PWD/zig-linux-x86_64-0.14.0/zig" >> "$GITHUB_ENV"
+          "$PWD/zig-linux-x86_64-0.14.0/zig" version
+
+      - name: Build better-speedtest
+        run: |
+          set -euo pipefail
+          "$ZIG" cc -target arm-linux-musleabihf -O2 -static -Wall -Wextra -o better-speedtest tools/speedtest/better-speedtest.c
+          file better-speedtest
+          ls -l better-speedtest
+          sha256sum better-speedtest
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: better-speedtest-armv7
+          retention-days: 30
+          if-no-files-found: error
+          path: better-speedtest
