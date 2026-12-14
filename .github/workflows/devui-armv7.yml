@@ -26,6 +26,7 @@ on:
       - "scripts/patch-devui-repaint.py"
       - "scripts/patch-devui-releasedbg.py"
       - "scripts/patch-devui-features.py"
+      - "scripts/patch-devui-ml1.py"
       - "tools/devui/ui-overrides/**"
 
 permissions:
@@ -70,7 +71,8 @@ jobs:
           python3 scripts/patch-devui-nosleep.py devui
           python3 scripts/patch-devui-repaint.py devui
           python3 scripts/patch-devui-releasedbg.py devui
-          python3 scripts/patch-devui-features.py devui
+      python3 scripts/patch-devui-features.py devui
+      python3 scripts/patch-devui-ml1.py devui
 
       - name: Build static freetype (armv7 musl)
         run: |
