@@ -148,6 +148,80 @@ def patch_lock_badge_scale(root: pathlib.Path) -> None:
     print("htmlmain.c: lock badge scaled to canvas (visible 长按解锁 hint)")
 
 
+def patch_u50_wifi_netdevs(root: pathlib.Path) -> None:
+    """U50 Pro WiFi netdev layout: wlan0 = 2.4G, wlan1 = 5G (U60 uses wlan2).
+
+    zwrt-devui only knows the U60 Pro (wlan0 2.4G / wlan2 5G) and TopFlow
+    (wlan0 5G).  On MU5120 the 5G AP is wlan1, so the 5G switch read wlan2
+    (missing) as off and the master toggle brought wlan0 down while leaving
+    wlan1 up -> WiFi appeared to turn itself off.
+    """
+    path = root / "src" / "htmlmain.c"
+    text = path.read_text(encoding="utf-8")
+    if "wlan5_dev" in text:
+        print("htmlmain.c: U50 wifi netdevs already patched")
+        return
+
+    old = "static int dev_is_tf(void) { return g_dev == DEV_TOPFLOW; }"
+    new = """static int g_u50;   /* U50 Pro (MU5120): wlan0 = 2.4G, wlan1 = 5G (U60: wlan2 = 5G) */
+static int dev_is_tf(void) { return g_dev == DEV_TOPFLOW; }
+static const char *wlan5_dev(void) { return g_u50 ? "wlan1" : "wlan2"; }"""
+    if old not in text:
+        raise SystemExit("htmlmain.c: dev_is_tf anchor missing")
+    text = text.replace(old, new, 1)
+
+    old = """static int dev_from_name(const char *s)
+{
+    return s && (!strcasecmp(s, "mu5252") || !strcasecmp(s, "topflow")) ? DEV_TOPFLOW : DEV_U60;
+}"""
+    new = """static int dev_from_name(const char *s)
+{
+    g_u50 = s && (strstr(s, "5120") || !strcasecmp(s, "u50") || !strcasecmp(s, "u50pro"));
+    return s && (!strcasecmp(s, "mu5252") || !strcasecmp(s, "topflow")) ? DEV_TOPFLOW : DEV_U60;
+}"""
+    if old not in text:
+        raise SystemExit("htmlmain.c: dev_from_name anchor missing")
+    text = text.replace(old, new, 1)
+
+    old = """    if (read_line_file("/sys/class/net/wlan0/operstate", v, sizeof v)) a->w0_up = !strcmp(v, "up");
+    if (read_line_file("/sys/class/net/wlan2/operstate", v, sizeof v)) a->w2_up = !strcmp(v, "up");"""
+    new = """    if (read_line_file("/sys/class/net/wlan0/operstate", v, sizeof v)) a->w0_up = !strcmp(v, "up");
+    {   char dev5[48];   /* U50 Pro: 5G radio is wlan1, not wlan2 */
+        snprintf(dev5, sizeof dev5, "/sys/class/net/%s/operstate", wlan5_dev());
+        if (read_line_file(dev5, v, sizeof v)) a->w2_up = !strcmp(v, "up");
+    }"""
+    if old not in text:
+        raise SystemExit("htmlmain.c: operstate anchor missing")
+    text = text.replace(old, new, 1)
+
+    old = """                  "echo @PS; iw dev wlan0 get power_save 2>/dev/null || iw dev wlan2 get power_save 2>/dev/null;"
+                  "echo @ST;");"""
+    new = """                  "echo @PS; iw dev wlan0 get power_save 2>/dev/null || iw dev %s get power_save 2>/dev/null;"
+                  "echo @ST;", wlan5_dev());"""
+    if old not in text:
+        raise SystemExit("htmlmain.c: power_save cmd anchor missing")
+    text = text.replace(old, new, 1)
+
+    old = """                                snprintf(cmd, sizeof cmd,
+                                    "(ifconfig wlan0 %s; ifconfig wlan2 %s) >/dev/null 2>&1", ic, ic);"""
+    new = """                                snprintf(cmd, sizeof cmd,
+                                    "(ifconfig wlan0 %s; ifconfig %s %s) >/dev/null 2>&1", ic, wlan5_dev(), ic);"""
+    if old not in text:
+        raise SystemExit("htmlmain.c: wifi master toggle anchor missing")
+    text = text.replace(old, new, 1)
+
+    old = """                            snprintf(cmd, sizeof cmd, "ifconfig %s %s >/dev/null 2>&1",
+                                     dev_is_tf() ? "wlan0" : is24 ? "wlan0" : "wlan2", on ? "down" : "up");"""
+    new = """                            snprintf(cmd, sizeof cmd, "ifconfig %s %s >/dev/null 2>&1",
+                                     dev_is_tf() ? "wlan0" : is24 ? "wlan0" : wlan5_dev(), on ? "down" : "up");"""
+    if old not in text:
+        raise SystemExit("htmlmain.c: wifi band toggle anchor missing")
+    text = text.replace(old, new, 1)
+
+    path.write_text(text, encoding="utf-8")
+    print("htmlmain.c: U50 wifi netdev mapping patched (5G = wlan1)")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("root")
@@ -156,6 +230,7 @@ def main() -> None:
     patch_wallpaper_paths(root)
     patch_power_toast(root)
     patch_lock_badge_scale(root)
+    patch_u50_wifi_netdevs(root)
 
 
 if __name__ == "__main__":
