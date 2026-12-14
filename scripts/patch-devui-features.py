@@ -84,6 +84,70 @@ def patch_power_toast(root: pathlib.Path) -> None:
     print("htmlmain.c: power confirm now shows a toast")
 
 
+def patch_lock_badge_scale(root: pathlib.Path) -> None:
+    """Scale the lock-screen "长按解锁" badge to the actual canvas.
+
+    Upstream lays the badge out for a 320x480 canvas (x=(320-w)/2, y=430); on the
+    U50 Pro canvas (240x360) it was drawn at y=430, i.e. off-screen, so the locked
+    preview gave no hint that a long press unlocks it.
+    """
+    path = root / "src" / "htmlmain.c"
+    text = path.read_text(encoding="utf-8")
+    old_sig = "static void draw_lock_icon(void)\n{\n    const int w = 132, h = 32, x = (320 - w) / 2, y = 430;"
+    new_body = """static void draw_lock_icon(int vw, int vh)
+{
+    /* Upstream is laid out for 320x480; scale to the real canvas (240x360 here)
+     * or the badge lands at y=430, i.e. off-screen. */
+    const float sc = (float)vw / 320.0f;
+    const int w = (int)(132 * sc), h = (int)(32 * sc);
+    const int x = (vw - w) / 2, y = vh - (int)(50 * sc);
+    const int fs = (int)(14 * sc);"""
+    if old_sig not in text:
+        if "draw_lock_icon(int vw, int vh)" in text:
+            print("htmlmain.c: lock badge already scaled")
+            return
+        raise SystemExit("htmlmain.c: draw_lock_icon anchor missing")
+    text = text.replace(old_sig, new_body, 1)
+
+    old_cx = """    const float cx = (float)x + 24.f, cy = (float)y + h / 2.f + 1.f;
+    int tw = html_view_text_width_px(hint, 14);"""
+    new_cx = """    const float cx = (float)x + 24.f * sc, cy = (float)y + h / 2.f + 1.f;
+    int tw = html_view_text_width_px(hint, fs);"""
+    if old_cx not in text:
+        raise SystemExit("htmlmain.c: lock badge centre anchor missing")
+    text = text.replace(old_cx, new_cx, 1)
+
+    old_art = """    html_view_arc(cx, cy - 3.f, 4.5f, 2.f, -90.f, 90.f, RGB3(fg), 255);
+    html_view_line(cx - 4.5f, cy - 3.f, cx - 4.5f, cy, 2.f, RGB3(fg), 255);
+    html_view_line(cx + 4.5f, cy - 3.f, cx + 4.5f, cy, 2.f, RGB3(fg), 255);
+    html_view_fill_round_rect((int)cx - 7, (int)cy, 14, 10, 2, RGB3(fg), 255);
+    html_view_draw_text_px((int)cx + 14 + (w - 38 - tw) / 2, y + 7, hint, 14, 0, RGB3(fg), 255);"""
+    new_art = """    html_view_arc(cx, cy - 3.f * sc, 4.5f * sc, 2.f * sc, -90.f, 90.f, RGB3(fg), 255);
+    html_view_line(cx - 4.5f * sc, cy - 3.f * sc, cx - 4.5f * sc, cy, 2.f * sc, RGB3(fg), 255);
+    html_view_line(cx + 4.5f * sc, cy - 3.f * sc, cx + 4.5f * sc, cy, 2.f * sc, RGB3(fg), 255);
+    html_view_fill_round_rect((int)(cx - 7 * sc), (int)cy, (int)(14 * sc), (int)(10 * sc), 2, RGB3(fg), 255);
+    html_view_draw_text_px((int)(cx + 14 * sc) + (w - (int)(38 * sc) - tw) / 2,
+                           y + (h - fs) / 2, hint, fs, 0, RGB3(fg), 255);"""
+    if old_art not in text:
+        raise SystemExit("htmlmain.c: lock badge art anchor missing")
+    text = text.replace(old_art, new_art, 1)
+
+    old_call1 = "    if (g_lock_state == 1) draw_lock_icon();   /* locked preview: lock glyph */"
+    new_call1 = "    if (g_lock_state == 1) draw_lock_icon(disp->width, disp->height);   /* locked preview: lock glyph */"
+    if old_call1 not in text:
+        raise SystemExit("htmlmain.c: lock call 1 anchor missing")
+    text = text.replace(old_call1, new_call1, 1)
+
+    old_call2 = "    if (g_lock_state == 1) draw_lock_icon();\n    html_view_target_end();"
+    new_call2 = "    if (g_lock_state == 1) draw_lock_icon(g_live_d->width, g_live_d->height);\n    html_view_target_end();"
+    if old_call2 not in text:
+        raise SystemExit("htmlmain.c: lock call 2 anchor missing")
+    text = text.replace(old_call2, new_call2, 1)
+
+    path.write_text(text, encoding="utf-8")
+    print("htmlmain.c: lock badge scaled to canvas (visible 长按解锁 hint)")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("root")
@@ -91,6 +155,7 @@ def main() -> None:
     root = pathlib.Path(args.root).resolve()
     patch_wallpaper_paths(root)
     patch_power_toast(root)
+    patch_lock_badge_scale(root)
 
 
 if __name__ == "__main__":
