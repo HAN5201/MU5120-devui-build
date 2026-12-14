@@ -1,0 +1,203 @@
+name: devui-armv7
+
+# Cross-build zwrt-devui (front-panel UI renderer) for the ZTE U50 Pro (MU5120).
+#
+# Upstream ships aarch64 + Bootlin toolchain builds for the U60 Pro. For the
+# armv7 U50 Pro we rebuild the same pinned sources with Zig:
+#   freetype 25a08f24... (minimal static module set, no make/configure)
+#   litehtml 9bc84b8b... (+ upstream litehtml.patch, no cmake)
+#   zwrt-devui 33333s/zwrt-devui @ main
+#
+# Output: zwrt-devui (ELF32 ARM static) + version.json.
+# Deploy: stage under /cache/zwrt-devui-u50pro-app (see docs/DEVUI_PORT.md).
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/devui-armv7.yml"
+      - "tools/devui/**"
+      - "scripts/patch-devui-u50pro.py"
+      - "scripts/patch-devui-touch.py"
+      - "scripts/patch-devui-loopdebug.py"
+      - "scripts/patch-devui-backlight-on.py"
+      - "scripts/patch-devui-nosleep.py"
+      - "scripts/patch-devui-repaint.py"
+      - "scripts/patch-devui-releasedbg.py"
+      - "scripts/patch-devui-features.py"
+      - "tools/devui/ui-overrides/**"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout this repo (fb_disp.c backend)
+        uses: actions/checkout@v4
+
+      - name: Install Zig 0.14.0
+        run: |
+          curl -fsSL -o zig.tar.xz "https://ziglang.org/download/0.14.0/zig-linux-x86_64-0.14.0.tar.xz"
+          tar -xJf zig.tar.xz
+          echo "ZIG=$PWD/zig-linux-x86_64-0.14.0/zig" >> "$GITHUB_ENV"
+          echo "ZCC=$PWD/zig-linux-x86_64-0.14.0/zig" >> "$GITHUB_ENV"
+          "$PWD/zig-linux-x86_64-0.14.0/zig" version
+
+      - name: Fetch pinned sources
+        run: |
+          git clone --depth 1 https://github.com/33333s/zwrt-devui.git devui
+          git clone --depth 1 https://github.com/freetype/freetype.git ft
+          git -C ft fetch --depth 1 origin 25a08f24cfc0da879d1938352d026532f280b77e
+          git -C ft checkout -q FETCH_HEAD
+          git clone --depth 1 https://github.com/litehtml/litehtml.git lh
+          git -C lh fetch --depth 1 origin 9bc84b8b8d15a4e50f18b327aa30955048b441c2
+          git -C lh checkout -q FETCH_HEAD
+          git -C lh apply "$PWD/devui/scripts/litehtml.patch"
+          echo "devui:  $(git -C devui rev-parse HEAD)"
+          echo "ft:     $(git -C ft rev-parse HEAD)"
+          echo "lh:     $(git -C lh rev-parse HEAD)"
+
+      - name: Patch zwrt-devui for U50 Pro (boot mode)
+        run: |
+          python3 scripts/patch-devui-u50pro.py devui
+          python3 scripts/patch-devui-touch.py devui
+          python3 scripts/patch-devui-loopdebug.py devui
+          python3 scripts/patch-devui-backlight-on.py devui
+          python3 scripts/patch-devui-nosleep.py devui
+          python3 scripts/patch-devui-repaint.py devui
+          python3 scripts/patch-devui-releasedbg.py devui
+          python3 scripts/patch-devui-features.py devui
+
+      - name: Build static freetype (armv7 musl)
+        run: |
+          set -euo pipefail
+          mkdir -p ftbuild ftout/lib
+          cat > ftbuild/ftmodule_min.h <<'EOF'
+          FT_USE_MODULE( FT_Module_Class, autofit_module_class )
+          FT_USE_MODULE( FT_Driver_ClassRec, tt_driver_class )
+          FT_USE_MODULE( FT_Driver_ClassRec, cff_driver_class )
+          FT_USE_MODULE( FT_Module_Class, psaux_module_class )
+          FT_USE_MODULE( FT_Module_Class, psnames_module_class )
+          FT_USE_MODULE( FT_Module_Class, pshinter_module_class )
+          FT_USE_MODULE( FT_Module_Class, sfnt_module_class )
+          FT_USE_MODULE( FT_Renderer_Class, ft_smooth_renderer_class )
+          EOF
+          SRCS="base/ftbase base/ftsystem base/ftinit base/ftdebug base/ftbbox \
+                base/ftbitmap base/ftglyph base/ftmm cache/ftcache autofit/autofit \
+                truetype/truetype cff/cff psaux/psaux psnames/psnames \
+                pshinter/pshinter sfnt/sfnt smooth/smooth gzip/ftgzip"
+          for s in $SRCS; do
+            o="ftbuild/$(echo "$s" | tr / _).o"
+            "$ZIG" cc -target arm-linux-musleabihf -O2 -DFT2_BUILD_LIBRARY \
+              -Ift/include -Iftbuild \
+              -DFT_CONFIG_MODULES_H='"ftmodule_min.h"' \
+              -c "ft/src/$s.c" -o "$o"
+          done
+          "$ZIG" ar rcs ftout/lib/libfreetype.a ftbuild/*.o
+          cp -r ft/include ftout/include
+          echo "FT OK $(du -h ftout/lib/libfreetype.a | cut -f1)"
+
+      - name: Build static litehtml (armv7 musl)
+        run: |
+          set -euo pipefail
+          mkdir -p lhbuild lhout/lib
+          GUMBO_INC="-Ilh/src/gumbo/include -Ilh/src/gumbo/include/gumbo"
+          for f in lh/src/gumbo/*.c; do
+            "$ZIG" cc -target arm-linux-musleabihf -O2 -w $GUMBO_INC \
+              -c "$f" -o "lhbuild/gumbo_$(basename "$f" .c).o"
+          done
+          for f in lh/src/*.cpp; do
+            "$ZIG" c++ -target arm-linux-musleabihf -O2 -std=c++17 -w \
+              -Ilh/include -Ilh/include/litehtml $GUMBO_INC \
+              -c "$f" -o "lhbuild/lh_$(basename "$f" .cpp).o"
+          done
+          "$ZIG" ar rcs lhout/lib/liblitehtml.a lhbuild/*.o
+          cp -r lh/include lhout/include
+          echo "LH OK $(du -h lhout/lib/liblitehtml.a | cut -f1)"
+
+      - name: Build zwrt-devui (armv7 musl, static)
+        run: |
+          set -euo pipefail
+          FT_DIR="$PWD/ftout"; LH_DIR="$PWD/lhout"
+          cd devui
+          CFLAGS="-std=c11 -Os -ffunction-sections -fdata-sections \
+            -Wall -Wextra -Wno-unused-parameter \
+            -D_GNU_SOURCE -DLV_CONF_INCLUDE_SIMPLE \
+            -I. -Iinclude -Ithird_party/stb -I$FT_DIR/include"
+          OBJ_DIR="$(mktemp -d)"
+          OBJS=""
+          for s in backlight data devui_ext drm_disp json key_input touch_input livewp selfcheck htmlmain; do
+            "$ZIG" cc -target arm-linux-musleabihf $CFLAGS -pthread -c "src/${s}.c" -o "$OBJ_DIR/${s}.o"
+            OBJS="$OBJS $OBJ_DIR/${s}.o"
+          done
+          CXXFLAGS="-std=c++17 -O2 -w -Iinclude -I$FT_DIR/include -I$LH_DIR/include \
+            -I$LH_DIR/include/litehtml -Ithird_party/stb"
+          "$ZIG" c++ -target arm-linux-musleabihf $CXXFLAGS -c src/html_view.cpp -o "$OBJ_DIR/html_view.o"
+          "$ZIG" c++ -target arm-linux-musleabihf -static $OBJS "$OBJ_DIR/html_view.o" \
+            "$LH_DIR/lib/liblitehtml.a" "$FT_DIR/lib/libfreetype.a" \
+            -Wl,--gc-sections -s -pthread -lm -o zwrt-devui
+          file zwrt-devui
+          ls -l zwrt-devui
+          sha256sum zwrt-devui | tee SHA256SUMS
+
+      - name: Build zwrt-devui fbdev variant (U50 Pro panel)
+        run: |
+          set -euo pipefail
+          FT_DIR="$PWD/ftout"; LH_DIR="$PWD/lhout"
+          cd devui
+          cp ../tools/devui/fb_disp.c src/fb_disp.c
+          CFLAGS="-std=c11 -Os -ffunction-sections -fdata-sections \
+            -Wall -Wextra -Wno-unused-parameter \
+            -D_GNU_SOURCE -DLV_CONF_INCLUDE_SIMPLE \
+            -DDEVUI_DEFAULT_DIR=\"/cache/devui-u50pro-app\" \
+            -DBL_DIR=\"/sys/class/leds/backlight_led\" \
+            -I. -Iinclude -Ithird_party/stb -I$FT_DIR/include"
+          OBJ_DIR="$(mktemp -d)"
+          OBJS=""
+          for s in backlight data devui_ext fb_disp json key_input touch_input livewp selfcheck htmlmain; do
+            "$ZIG" cc -target arm-linux-musleabihf $CFLAGS -pthread -c "src/${s}.c" -o "$OBJ_DIR/${s}.o"
+            OBJS="$OBJS $OBJ_DIR/${s}.o"
+          done
+          CXXFLAGS="-std=c++17 -O2 -w -Iinclude -I$FT_DIR/include -I$LH_DIR/include \
+            -I$LH_DIR/include/litehtml -Ithird_party/stb"
+          "$ZIG" c++ -target arm-linux-musleabihf $CXXFLAGS -c src/html_view.cpp -o "$OBJ_DIR/html_view.o"
+          "$ZIG" c++ -target arm-linux-musleabihf -static $OBJS "$OBJ_DIR/html_view.o" \
+            "$LH_DIR/lib/liblitehtml.a" "$FT_DIR/lib/libfreetype.a" \
+            -Wl,--gc-sections -s -pthread -lm -o zwrt-devui-fbdev
+          file zwrt-devui-fbdev
+          ls -l zwrt-devui-fbdev
+          sha256sum zwrt-devui-fbdev >> SHA256SUMS
+
+      - name: Bundle CJK font (Noto Sans SC subset)
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 8 --retry-all-errors --retry-delay 3 --connect-timeout 20 --max-time 300 \
+            -o NotoSansSC.otf \
+            "https://github.com/notofonts/noto-cjk/raw/main/Sans/SubsetOTF/SC/NotoSansSC-Regular.otf"
+          ls -l NotoSansSC.otf
+          python3 -m pip install --quiet fonttools
+          python3 -m fontTools.subset NotoSansSC.otf \
+            --output-file=devui-font.otf \
+            --unicodes="U+0020-007E,U+00A0-00FF,U+2000-206F,U+2190-21FF,U+25A0-25FF,U+2600-26FF,U+3000-303F,U+4E00-9FFF,U+FF00-FFEF" \
+            --layout-features='*' --glyph-names --symbol-cmap --legacy-cmap \
+            --notdef-glyph --notdef-outline --recommended-glyphs
+          ls -l devui-font.otf
+          sha256sum devui-font.otf | tee devui-font.sha256
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-devui-armv7
+          retention-days: 30
+          if-no-files-found: error
+          path: |
+            devui/zwrt-devui
+            devui/zwrt-devui-fbdev
+            devui/SHA256SUMS
+            devui/version.json
+            devui-font.otf
+            devui-font.sha256
