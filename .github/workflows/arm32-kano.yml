@@ -1,0 +1,85 @@
+name: arm32-kano
+
+# Build the U50 Pro (MU5120) ARM32 image from kanoqwq/zwrt-datad@arm32, which is
+# 24 commits ahead of upstream arm32 and ships the full vendor-style console:
+# DNS AdBlock (DoT/DoH/DoQ), Wi-Fi repeater (MAC split routing + NAT66), battery
+# history, per-client stats, Theme Studio, DevUI lifecycle, ...
+#
+# The branch pins version 99999 and disables auto-update on purpose.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/arm32-kano.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SOURCE_REPO: https://github.com/kanoqwq/zwrt-datad.git
+      SOURCE_BRANCH: arm32
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Clone kanoqwq/zwrt-datad@arm32
+        run: |
+          git clone --depth 1 --branch "$SOURCE_BRANCH" "$SOURCE_REPO" src
+          git -C src rev-parse HEAD | tee src-commit.txt
+          git -C src log --oneline -3
+
+      - name: Patch web console (power buttons)
+        run: python3 scripts/patch-kano-web-power.py src
+
+      - name: Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build web assets
+        working-directory: src
+        run: |
+          npm ci --prefix web
+          npm run build --prefix web
+          test -f web/dist/embedded.rs
+          ls -la web/dist | head -20
+
+      - name: Rust 1.89 + armv7 target
+        uses: dtolnay/rust-toolchain@1.89.0
+        with:
+          targets: armv7-unknown-linux-musleabihf
+
+      - name: Install Zig 0.14.0
+        run: |
+          curl -fsSL -o zig.tar.xz "https://ziglang.org/download/0.14.0/zig-linux-x86_64-0.14.0.tar.xz"
+          tar -xJf zig.tar.xz
+          echo "ZIG=$PWD/zig-linux-x86_64-0.14.0/zig" >> "$GITHUB_ENV"
+          "$PWD/zig-linux-x86_64-0.14.0/zig" version
+
+      - name: Build armv7 web-ui binary
+        working-directory: src
+        run: bash scripts/build-arm32-web.sh
+
+      - name: Show artifacts
+        working-directory: src
+        run: |
+          ls -la build/web-ui/armv7
+          cat build/web-ui/armv7/SHA256SUMS
+          cat build/web-ui/armv7/build-info.json 2>/dev/null || true
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-datad-armv7-kano
+          retention-days: 30
+          if-no-files-found: error
+          path: |
+            src/build/web-ui/armv7/zwrt-datad-armv7-web
+            src/build/web-ui/armv7/SHA256SUMS
+            src/build/web-ui/armv7/build-info.json
+            src-commit.txt
