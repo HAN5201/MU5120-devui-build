@@ -42,6 +42,9 @@ jobs:
       - name: Patch U50 LTE NAS wrapper
         run: python3 scripts/patch-u50-nas-wrapper.py src
 
+      - name: Patch U50 QoS cache
+        run: python3 scripts/patch-u50-qos-cache.py src
+
       - name: Node 22
         uses: actions/setup-node@v4
         with:
