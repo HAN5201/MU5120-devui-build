@@ -84,6 +84,13 @@ def main() -> None:
         raise SystemExit("u50_ctl.rs: CONTROLS anchor missing")
     text = text.replace(old, new, 1)
 
+    # 1b) read-only action list (server.rs routes READ_ACTIONS through read_model)
+    old = '    "wifi.status",\n    "wifi.dual_band_status",\n    "device.options.status",'
+    new = '    "wifi.status",\n    "wifi.dual_band_status",\n    "wifi.state",\n    "device.options.status",'
+    if old not in text:
+        raise SystemExit("u50_ctl.rs: READ_ACTIONS anchor missing")
+    text = text.replace(old, new, 1)
+
     old = '    "wifi.set_module",\n    "wifi.set_dual_band",\n    "wifi.configure",\n'
     new = ('    "wifi.set_module",\n    "wifi.set_dual_band",\n    "wifi.configure",\n'
            '    "wifi.radio.set",\n')
