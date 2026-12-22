@@ -28,6 +28,7 @@ on:
       - "scripts/patch-devui-features.py"
       - "scripts/patch-devui-ml1.py"
       - "scripts/patch-devui-nolock.py"
+      - "scripts/patch-devui-carriers.py"
       - "tools/devui/ui-overrides/**"
 
 permissions:
@@ -75,6 +76,7 @@ jobs:
           python3 scripts/patch-devui-features.py devui
           python3 scripts/patch-devui-ml1.py devui
           python3 scripts/patch-devui-nolock.py devui
+          python3 scripts/patch-devui-carriers.py devui
 
       - name: Build static freetype (armv7 musl)
         run: |
