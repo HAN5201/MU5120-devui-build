@@ -174,34 +174,6 @@ static void scale_row(const uint16_t *src0, const uint16_t *src1, int src_w,
         out[x] = expand(px);
     }}
 
-/* MU5120 / U50 Pro: the vendor sleep manager blanks the panel (fb_blank 4)
- * before DevUI starts. Opening /dev/fb0 does not unblank it, and a bare
- * unblank only runs the fb notifier chain when the blank state actually
- * changes. Result on 2026-12-25: either the panel stays dark, or it comes
- * back on through a driver re-init that never notifies the tlsc touch
- * controller, so its irq stays disabled and the UI is shown but touch is
- * dead ("DevUI 無法動"). Force a blank -> unblank cycle once the fb is
- * open: panel on + touch controller resumed. */
-static void fb_unblank_cycle(int fd)
-{
-    int f = open("/sys/class/graphics/fb0/blank", O_WRONLY);
-    if (f >= 0) {
-        if (write(f, "4\n", 2) == 2) {
-            usleep(250000);
-            if (write(f, "0\n", 2) == 2) {
-                usleep(250000);
-                close(f);
-                return;
-            }
-        }
-        close(f);
-    }
-    (void)ioctl(fd, FBIOBLANK, 4);
-    usleep(250000);
-    (void)ioctl(fd, FBIOBLANK, 0);
-    usleep(250000);
-}
-
 static int panel_init(drm_disp_t *d)
 {
     int fd = open(DEVUI_FB_DEVICE, O_RDWR | O_CLOEXEC);
@@ -235,8 +207,6 @@ static int panel_init(drm_disp_t *d)
         close(fd);
         return -1;
     }
-
-    fb_unblank_cycle(fd);   /* panel on + tlsc touch resumed */
 
     g_fb.fd = fd;
     g_fb.map = (uint8_t *)map;
