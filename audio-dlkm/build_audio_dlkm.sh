@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# MU5120 (SDXLEMUR / 5.4.226) audio dlkm builder.
+# 在 Linux x86_64 上运行；用开源包内核源码 + 设备实际 /proc/config.gz 配置，
+# 编译 techpack/audio 的 21 个 .ko，输出到 out/mu5120-audio-dlkm.tar.gz。
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+OUT_DIR="$SCRIPT_DIR/out"
+TGZ=""
+SRC_ROOT=""
+CROSS="arm-linux-gnueabihf-"
+USE_CLANG=0
+JOBS="$(nproc 2>/dev/null || echo 4)"
+KVER="226"
+
+usage() {
+  cat <<USAGE
+用法: $0 [选项]
+  --tgz <ZTE_MU5120_OpenSource_code.tgz>  从开源包解压内核树（约 2GB 磁盘）
+  --src <SDX65_OpenSource 目录>           使用已解压的源码（含 src/kernel/msm-5.4）
+  --out <目录>                            输出目录（默认 ./out）
+  --cross <前缀>                          交叉工具链前缀（默认 arm-linux-gnueabihf-）
+  --clang                                 用 clang 交叉编译（默认用 \${CROSS}gcc）
+  --jobs <N>                              并行编译数（默认 nproc）
+  -h, --help
+USAGE
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --tgz) TGZ="${2:-}"; shift 2 ;;
+    --src) SRC_ROOT="${2:-}"; shift 2 ;;
+    --out) OUT_DIR="${2:-}"; shift 2 ;;
+    --cross) CROSS="${2:-}"; shift 2 ;;
+    --clang) USE_CLANG=1; shift ;;
+    --jobs) JOBS="${2:-}"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "未知参数: $1" >&2; usage; exit 2 ;;
+  esac
+done
+
+die() { echo "错误: $*" >&2; exit 1; }
+
+# ---------- 1. 定位内核源码树 ----------
+KDIR=""
+if [ -n "$SRC_ROOT" ]; then
+  if [ -f "$SRC_ROOT/Makefile" ] && [ -d "$SRC_ROOT/techpack/audio" ]; then
+    KDIR="$(cd "$SRC_ROOT" && pwd)"
+  elif [ -d "$SRC_ROOT/src/kernel/msm-5.4" ]; then
+    KDIR="$(cd "$SRC_ROOT/src/kernel/msm-5.4" && pwd)"
+  elif [ -d "$SRC_ROOT/SDX65_OpenSource/src/kernel/msm-5.4" ]; then
+    KDIR="$(cd "$SRC_ROOT/SDX65_OpenSource/src/kernel/msm-5.4" && pwd)"
+  else
+    die "--src 目录里找不到内核树（需要 src/kernel/msm-5.4 或直接是内核树根）"
+  fi
+else
+  if [ -z "$TGZ" ]; then
+    for c in "$SCRIPT_DIR/ZTE_MU5120_OpenSource_code.tgz" "$SCRIPT_DIR/../.tools/zte/ZTE_MU5120_OpenSource_code.tgz"; do
+      [ -f "$c" ] && TGZ="$c" && break
+    done
+  fi
+  [ -n "$TGZ" ] || die "请用 --tgz 指定源码包，或用 --src 指定已解压目录"
+  [ -f "$TGZ" ] || die "源码包不存在: $TGZ"
+  echo "[1/7] 解压内核树（只解压 src/kernel/msm-5.4，约 2GB，需要几分钟）..."
+  mkdir -p "$SCRIPT_DIR/work"
+  tar -xzf "$TGZ" -C "$SCRIPT_DIR/work" --wildcards \
+    --exclude='*/.git' --exclude='*/.git/*' \
+    'SDX65_OpenSource/src/kernel/msm-5.4/*' || die "解压失败（检查磁盘空间是否 >5GB）"
+  KDIR="$SCRIPT_DIR/work/SDX65_OpenSource/src/kernel/msm-5.4"
+fi
+[ -f "$KDIR/Makefile" ] || die "内核 Makefile 不存在: $KDIR/Makefile"
+[ -f "$KDIR/techpack/audio/Makefile.am" ] || die "techpack/audio/Makefile.am 不存在"
+echo "[1/7] 内核树: $KDIR"
+
+# ---------- 2. 对齐版本号 5.4.226 与设备配置 ----------
+echo "[2/7] 设置内核版本 5.4.226 并写入设备配置..."
+[ -f "$KDIR/Makefile.orig" ] || cp "$KDIR/Makefile" "$KDIR/Makefile.orig"
+sed -i -E 's/^SUBLEVEL[[:space:]]*=.*/SUBLEVEL = 226/' "$KDIR/Makefile"
+grep -q '^SUBLEVEL = 226' "$KDIR/Makefile" || die "改 SUBLEVEL 失败"
+cp "$SCRIPT_DIR/device_config.txt" "$KDIR/.config"
+CFG="$KDIR/scripts/config"
+if [ -x "$CFG" ]; then
+  "$CFG" --file "$KDIR/.config" --disable LOCALVERSION_AUTO --set-str LOCALVERSION ""
+  "$CFG" --file "$KDIR/.config" --disable MODULE_SIG_ALL --disable MODULE_SIG --disable MODULE_SIG_FORCE
+  "$CFG" --file "$KDIR/.config" --disable SYSTEM_TRUSTED_KEYS --disable SYSTEM_REVOCATION_KEYS
+fi
+: > "$KDIR/.scmversion"   # 防止 setlocalversion 拼 git 后缀
+# 保留与设备一致的 non-SMP / PREEMPT 等；仅做一次 olddefconfig 补齐新符号
+MAKEVARS=(ARCH=arm CROSS_COMPILE="$CROSS")
+if [ "$USE_CLANG" = "1" ]; then
+  MAKEVARS+=(CC=clang CLANG_TRIPLE="$CROSS" LD="${CROSS}ld")
+else
+  MAKEVARS+=(CC="${CROSS}gcc")
+fi
+
+# ---------- 3. 配置 + modules_prepare ----------
+echo "[3/7] olddefconfig + modules_prepare..."
+make -C "$KDIR" "${MAKEVARS[@]}" olddefconfig
+make -C "$KDIR" "${MAKEVARS[@]}" -j"$JOBS" modules_prepare
+
+RELEASE="$(cat "$KDIR/include/config/kernel.release" 2>/dev/null || true)"
+echo "    kernel.release = $RELEASE"
+case "$RELEASE" in
+  5.4.226) ;;
+  *) die "kernel.release 是 '$RELEASE'，不是 5.4.226；检查 Makefile SUBLEVEL / LOCALVERSION / .scmversion" ;;
+esac
+
+# ---------- 4. 准备 techpack/audio 构建 ----------
+echo "[4/7] 准备 techpack/audio（Makefile + 头文件软链）..."
+AUDIO="$KDIR/techpack/audio"
+cp -f "$AUDIO/Makefile.am" "$AUDIO/Makefile"
+mkdir -p "$AUDIO/include/soc/qcom"
+ln -sfn "$KDIR/drivers/pinctrl/core.h"          "$AUDIO/soc/core.h"
+ln -sfn "$KDIR/drivers/pinctrl/pinctrl-utils.h" "$AUDIO/soc/pinctrl-utils.h"
+ln -sfn "$KDIR/drivers/base/regmap/internal.h"  "$AUDIO/include/soc/internal.h"
+ln -sfn "$KDIR/include/soc/qcom/secure_buffer.h" "$AUDIO/include/soc/qcom/secure_buffer.h"
+
+# ---------- 5. 编译 21 个 dlkm ----------
+echo "[5/7] 编译 techpack/audio（sdxlemur，目标 5.4.226，non-SMP/PREEMPT）..."
+make -C "$KDIR" "${MAKEVARS[@]}" -j"$JOBS" \
+  M="$AUDIO" AUDIO_ROOT="$AUDIO" UAPI_OUT="$AUDIO" MODNAME=audio \
+  TARGET_SUPPORT=sdxlemur CONFIG_ARCH_SDXLEMUR=y \
+  modules
+
+# ---------- 6. 收集产物 ----------
+echo "[6/7] 收集 .ko ..."
+MODS="
+soc/snd_event_dlkm
+soc/pinctrl_wcd_dlkm
+soc/swr_dlkm
+dsp/q6_dlkm
+soc/swr_ctrl_dlkm
+dsp/q6_pdr_dlkm
+dsp/q6_notifier_dlkm
+ipc/gpr_dlkm
+dsp/spf_core_dlkm
+dsp/audio_prm_dlkm
+dsp/audpkt_ion_dlkm
+ipc/audio_pkt_dlkm
+dsp/adsp_loader_dlkm
+asoc/codecs/stub_dlkm
+asoc/platform_dlkm
+asoc/codecs/wcd_core_dlkm
+asoc/codecs/mbhc_dlkm
+asoc/codecs/wcd9xxx_dlkm
+asoc/codecs/wsa881x_dlkm
+asoc/codecs/wcd934x/wcd934x_dlkm
+asoc/machine_dlkm
+"
+KO_OUT="$OUT_DIR/ko"
+rm -rf "$KO_OUT"; mkdir -p "$KO_OUT"
+MISSING=""
+for m in $MODS; do
+  if [ -f "$AUDIO/$m.ko" ]; then
+    mkdir -p "$KO_OUT/$(dirname "$m")"
+    cp -f "$AUDIO/$m.ko" "$KO_OUT/$m.ko"
+  else
+    MISSING="$MISSING $m"
+  fi
+done
+if [ -n "$MISSING" ]; then
+  echo "缺少模块:$MISSING" >&2
+  echo "（可能该模块在本配置下未启用；请检查上面的编译输出）" >&2
+  die "产物不完整"
+fi
+echo "$MODS" | sed '/^$/d' > "$KO_OUT/modules.list"
+cp -f "$SCRIPT_DIR/load_audio_dlkm.sh" "$KO_OUT/load_audio_dlkm.sh"
+cp -f "$SCRIPT_DIR/unload_audio_dlkm.sh" "$KO_OUT/unload_audio_dlkm.sh"
+tar -czf "$OUT_DIR/mu5120-audio-dlkm.tar.gz" -C "$KO_OUT" .
+
+echo "[7/7] 完成。产物: $OUT_DIR/mu5120-audio-dlkm.tar.gz"
+echo "    vermagic 检查（第一个模块）:"
+if command -v modinfo >/dev/null 2>&1; then
+  modinfo -F vermagic "$KO_OUT/soc/snd_event_dlkm.ko" || true
+else
+  strings "$KO_OUT/soc/snd_event_dlkm.ko" | grep -m1 '^vermagic=' || true
+fi
+cat <<NEXT
+
+下一步（在连着 MU5120 的机器上）:
+  ./push_and_load.sh            # 推送到 /cache/audio-dlkm 并加载
+  adb shell 'cat /proc/asound/cards; ls /dev/snd'
+回滚: 重启设备（模块在 /cache，不写入系统分区，重启即消失）
+NEXT

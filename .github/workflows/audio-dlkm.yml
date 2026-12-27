@@ -1,0 +1,66 @@
+name: mu5120-audio-dlkm
+
+# Build the audio kernel modules (techpack/audio dlkm) that the ZTE U50 Pro
+# (MU5120 / SDXLEMUR, kernel 5.4.226) firmware omitted, using the public
+# ZTE open-source package (kernel 5.4.147 source + device /proc/config.gz).
+# Output: out/mu5120-audio-dlkm.tar.gz + individual .ko files.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/audio-dlkm.yml"
+      - "audio-dlkm/**"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            make gcc flex bison bc libssl-dev libelf-dev \
+            gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
+          make --version | head -1
+          arm-linux-gnueabihf-gcc --version | head -1
+          gcc --version | head -1
+
+      - name: Download MU5120 open-source package
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 --retry-delay 5 -o ZTE_MU5120_OpenSource_code.tgz \
+            "https://download.ztedevices.com/device/global/support/opensource/7/20221107_01/ZTE_MU5120_OpenSource_code.tgz"
+          echo "cd730c3c54ff9c6e61ae6c090e25d89462100e3d91b6ceca46660bacf04f89a8  ZTE_MU5120_OpenSource_code.tgz" | sha256sum -c -
+          ls -l ZTE_MU5120_OpenSource_code.tgz
+
+      - name: Build audio dlkm
+        env:
+          KCFLAGS: "-Wno-error"
+        run: |
+          set -o pipefail
+          bash audio-dlkm/build_audio_dlkm.sh \
+            --tgz ZTE_MU5120_OpenSource_code.tgz \
+            --cross arm-linux-gnueabihf- \
+            --jobs "$(nproc)" 2>&1 | tee audio-dlkm/build.log
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mu5120-audio-dlkm
+          retention-days: 30
+          if-no-files-found: warn
+          path: |
+            audio-dlkm/out/mu5120-audio-dlkm.tar.gz
+            audio-dlkm/out/ko/**
+            audio-dlkm/build.log
