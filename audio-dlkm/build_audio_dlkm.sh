@@ -92,6 +92,9 @@ if [ "$USE_CLANG" = "1" ]; then
 else
   MAKEVARS+=(CC="${CROSS}gcc")
 fi
+# 设备 config 同时有 CONFIG_CPU_32v6K 与 CONFIG_CPU_32v7；强制 ARMv7 指令集，
+# 否则部分模块（wcd934x）的 cpsid i 内联汇编在 armv6k 下汇编失败。
+MAKEVARS+=(KCFLAGS="${KCFLAGS:--march=armv7-a -Wno-error}")
 
 # ---------- 3. 配置 + modules_prepare ----------
 echo "[3/7] olddefconfig + modules_prepare..."

@@ -45,7 +45,7 @@ jobs:
 
       - name: Build audio dlkm
         env:
-          KCFLAGS: "-Wno-error"
+          KCFLAGS: "-march=armv7-a -Wno-error"
         run: |
           set -o pipefail
           bash audio-dlkm/build_audio_dlkm.sh \
