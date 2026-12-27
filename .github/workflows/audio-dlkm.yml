@@ -53,6 +53,17 @@ jobs:
             --cross arm-linux-gnueabihf- \
             --jobs "$(nproc)" 2>&1 | tee audio-dlkm/build.log
 
+      - name: Build USB audio dlkm (snd-usb-audio)
+        env:
+          KCFLAGS: "-march=armv7-a -Wno-error"
+        run: |
+          set -o pipefail
+          bash audio-dlkm/build_extra_dlkm.sh \
+            --src audio-dlkm/work/SDX65_OpenSource/src/kernel/msm-5.4 \
+            --out audio-dlkm/out-extra \
+            --cross arm-linux-gnueabihf- \
+            --jobs "$(nproc)" 2>&1 | tee audio-dlkm/build-extra.log
+
       - name: Upload artifacts
         if: always()
         uses: actions/upload-artifact@v4
@@ -65,3 +76,5 @@ jobs:
             audio-dlkm/out/ko/**
             audio-dlkm/out/config.final
             audio-dlkm/build.log
+            audio-dlkm/out-extra/**
+            audio-dlkm/build-extra.log
