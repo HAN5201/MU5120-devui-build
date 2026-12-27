@@ -108,6 +108,25 @@ case "$RELEASE" in
   *) die "kernel.release 是 '$RELEASE'，不是 5.4.226；检查 Makefile SUBLEVEL / LOCALVERSION / .scmversion" ;;
 esac
 
+# ---------- 3b. 诊断：struct module 布局相关配置与设备配置是否一致 ----------
+# 设备内核 5.4.226 与本源码 5.4.147 的 struct module 必须布局一致，否则
+# 加载模块时 load_module 会因字段错位崩溃。这里打印所有与 struct module
+# 布局相关的配置项差异，便于排查。
+echo "[3b/7] 检查 struct module 布局相关配置..."
+mkdir -p "$OUT_DIR"
+cp -f "$KDIR/.config" "$OUT_DIR/config.final"
+CFG_DIFF=0
+for sym in MODULES_TREE_LOOKUP ARM_UNWIND TRACEPOINTS TREE_SRCU BPF_EVENTS JUMP_LABEL TRACING EVENT_TRACING FTRACE_MCOUNT_RECORD LIVEPATCH CONSTRUCTORS FUNCTION_ERROR_INJECTION MODULE_UNLOAD KALLSYMS KALLSYMS_ALL GENERIC_BUG SMP MODVERSIONS MODULE_SIG CFI_CLANG SYSFS UNUSED_SYMBOLS; do
+  a="$(grep -E "^(# )?CONFIG_${sym}(=| )" "$SCRIPT_DIR/device_config.txt" | head -1 || true)"
+  b="$(grep -E "^(# )?CONFIG_${sym}(=| )" "$KDIR/.config" | head -1 || true)"
+  if [ "$a" != "$b" ]; then
+    echo "    CONFIG DIFF $sym: device=[$a] build=[$b]"
+    CFG_DIFF=1
+  fi
+done
+[ "$CFG_DIFF" = "0" ] && echo "    与设备配置一致"
+echo "    final .config 已保存到 $OUT_DIR/config.final"
+
 # ---------- 4. 准备 techpack/audio 构建 ----------
 echo "[4/7] 准备 techpack/audio（Makefile + 头文件软链）..."
 AUDIO="$KDIR/techpack/audio"

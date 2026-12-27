@@ -63,4 +63,5 @@ jobs:
           path: |
             audio-dlkm/out/mu5120-audio-dlkm.tar.gz
             audio-dlkm/out/ko/**
+            audio-dlkm/out/config.final
             audio-dlkm/build.log
