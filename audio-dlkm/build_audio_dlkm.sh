@@ -112,6 +112,20 @@ esac
 echo "[4/7] 准备 techpack/audio（Makefile + 头文件软链）..."
 AUDIO="$KDIR/techpack/audio"
 cp -f "$AUDIO/Makefile.am" "$AUDIO/Makefile"
+# Makefile.am 原本只服务于 QTI 的独立 dlkm 构建，缺少头文件搜索路径（原
+# techpack/audio/Makefile 通过 LINUXINCLUDE 注入 -I.../include/asoc 等）。
+# 不补的话 asoc/codecs/wcd9xxx-utils.h 里的 #include "pdata.h" 找不到
+# （pdata.h 位于 include/asoc/）。顺带修掉原文多出的一个右括号：
+#   ifeq ($(TARGET_SUPPORT), sdxlemur))
+sed -i 's/^ifeq (\$(TARGET_SUPPORT), sdxlemur))/ifeq ($(TARGET_SUPPORT), sdxlemur)/' "$AUDIO/Makefile"
+grep -q 'MU5120 port: audio include dirs' "$AUDIO/Makefile" || cat >> "$AUDIO/Makefile" <<'EOF'
+
+# --- MU5120 port: audio include dirs (from original techpack/audio/Makefile) ---
+LINUXINCLUDE += -I$(AUDIO_ROOT)/include/uapi \
+                -I$(AUDIO_ROOT)/include/uapi/audio \
+                -I$(AUDIO_ROOT)/include/asoc \
+                -I$(AUDIO_ROOT)/include
+EOF
 mkdir -p "$AUDIO/include/soc/qcom"
 ln -sfn "$KDIR/drivers/pinctrl/core.h"          "$AUDIO/soc/core.h"
 ln -sfn "$KDIR/drivers/pinctrl/pinctrl-utils.h" "$AUDIO/soc/pinctrl-utils.h"
@@ -120,7 +134,10 @@ ln -sfn "$KDIR/include/soc/qcom/secure_buffer.h" "$AUDIO/include/soc/qcom/secure
 
 # ---------- 5. 编译 21 个 dlkm ----------
 echo "[5/7] 编译 techpack/audio（sdxlemur，目标 5.4.226，non-SMP/PREEMPT）..."
+# 双保险：include 路径同时通过 KCFLAGS 传给所有子目录（含 asoc/codecs）
+AUDIO_INC="-I$AUDIO/include/asoc -I$AUDIO/include -I$AUDIO/include/uapi -I$AUDIO/include/uapi/audio"
 make -C "$KDIR" "${MAKEVARS[@]}" -j"$JOBS" \
+  KCFLAGS="${KCFLAGS:--march=armv7-a -Wno-error} $AUDIO_INC" \
   M="$AUDIO" AUDIO_ROOT="$AUDIO" UAPI_OUT="$AUDIO" MODNAME=audio \
   TARGET_SUPPORT=sdxlemur CONFIG_ARCH_SDXLEMUR=y \
   modules
