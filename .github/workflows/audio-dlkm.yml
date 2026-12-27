@@ -31,9 +31,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             make gcc flex bison bc libssl-dev libelf-dev \
             gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
-          make --version | head -1
-          arm-linux-gnueabihf-gcc --version | head -1
-          gcc --version | head -1
+          make --version
+          arm-linux-gnueabihf-gcc --version
+          gcc --version
 
       - name: Download MU5120 open-source package
         run: |
