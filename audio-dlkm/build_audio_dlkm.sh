@@ -130,6 +130,26 @@ echo "    final .config 已保存到 $OUT_DIR/config.final"
 # ---------- 4. 准备 techpack/audio 构建 ----------
 echo "[4/7] 准备 techpack/audio（Makefile + 头文件软链）..."
 AUDIO="$KDIR/techpack/audio"
+
+# 设备内核 5.4.226 的 struct module 在 init 与 exit 之间比开源包 5.4.147 多 8 字节：
+# 设备自带模块（ioss.ko / aqc-ioss.ko）的 .gnu.linkonce.this_module 重定位为
+# init@0xf4、exit@0x200、section 大小 0x240；而 5.4.147 头文件编出 exit@0x1f8。
+# 不修正时 load_module 会按错位字段读 struct module 直接 oops（panic_on_oops 下重启）。
+# 在 init 之后插入 8 字节填充，使 this_module 的 exit 偏移与设备内核一致。
+MODH="$KDIR/include/linux/module.h"
+if ! grep -q '__mu5120_abi_pad' "$MODH"; then
+  python3 - "$MODH" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+old = "\t/* Startup function. */\n\tint (*init)(void);\n"
+new = old + "\n\t/* MU5120: pad to match vendor 5.4.226 struct module ABI (exit@0x200) */\n\tu64 __mu5120_abi_pad;\n"
+assert s.count(old) == 1, "module.h pattern count=%d" % s.count(old)
+open(p, 'w').write(s.replace(old, new))
+PY
+  grep -q '__mu5120_abi_pad' "$MODH" || die "修改 module.h 失败"
+fi
+
 cp -f "$AUDIO/Makefile.am" "$AUDIO/Makefile"
 # Makefile.am 原本只服务于 QTI 的独立 dlkm 构建，缺少头文件搜索路径（原
 # techpack/audio/Makefile 通过 LINUXINCLUDE 注入 -I.../include/asoc 等）。
