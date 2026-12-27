@@ -10,6 +10,7 @@ TGZ=""
 SRC_ROOT=""
 CROSS="arm-linux-gnueabihf-"
 USE_CLANG=0
+DIAG=0
 JOBS="$(nproc 2>/dev/null || echo 4)"
 KVER="226"
 
@@ -21,6 +22,7 @@ usage() {
   --out <目录>                            输出目录（默认 ./out）
   --cross <前缀>                          交叉工具链前缀（默认 arm-linux-gnueabihf-）
   --clang                                 用 clang 交叉编译（默认用 \${CROSS}gcc）
+  --diag                                  诊断构建：wcd_core 探测时（供电+复位到位）扫描 i2c 总线
   --jobs <N>                              并行编译数（默认 nproc）
   -h, --help
 USAGE
@@ -33,6 +35,7 @@ while [ $# -gt 0 ]; do
     --out) OUT_DIR="${2:-}"; shift 2 ;;
     --cross) CROSS="${2:-}"; shift 2 ;;
     --clang) USE_CLANG=1; shift ;;
+    --diag) DIAG=1; shift ;;
     --jobs) JOBS="${2:-}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "未知参数: $1" >&2; usage; exit 2 ;;
@@ -151,6 +154,66 @@ PY
   grep -q '__mu5120_abi_pad' "$MODH" || die "修改 module.h 失败"
 fi
 
+# 可选诊断补丁（--diag）：在 wcd9xxx_i2c_probe 完成供电使能 + reset 拉高之后，
+# 延时 100ms 扫描 i2c 0~5 号总线全部地址（只读探测），确认 codec 是否挂在别的
+# 地址/总线上，或复位后需要更长稳定时间。日志带 "MU5120-DIAG" 前缀。
+if [ "$DIAG" = "1" ]; then
+  echo "[4/7] 打诊断补丁：wcd9xxx-core.c 探测时扫描 i2c 总线..."
+  python3 - "$AUDIO/asoc/codecs/wcd9xxx-core.c" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+anchor = (
+    "\t\tret = wcd9xxx_reset(wcd9xxx->dev);\n"
+    "\t\tif (ret) {\n"
+    "\t\t\tpr_err(\"%s: Resetting Codec failed\\n\", __func__);\n"
+    "\t\t\tgoto err_supplies;\n"
+    "\t\t}\n"
+)
+assert s.count(anchor) == 1, "anchor count=%d" % s.count(anchor)
+diag = r"""
+#ifdef MU5120_DIAG
+	{
+		struct i2c_adapter *__adap;
+		struct i2c_msg __msg;
+		u8 __rbuf;
+		int __bus, __addr, __k;
+
+		msleep(100);
+		pr_info("MU5120-DIAG: reset done, scanning i2c buses\n");
+		for (__bus = 0; __bus <= 5; __bus++) {
+			if (__bus == client->adapter->nr) {
+				__adap = client->adapter;
+			} else {
+				__adap = i2c_get_adapter(__bus);
+				if (!__adap)
+					continue;
+			}
+			pr_info("MU5120-DIAG: bus %d scan start\n", __bus);
+			for (__addr = 0x08; __addr <= 0x77; __addr++) {
+				__rbuf = 0;
+				__msg.addr = __addr;
+				__msg.flags = I2C_M_RD;
+				__msg.len = 1;
+				__msg.buf = &__rbuf;
+				__k = i2c_transfer(__adap, &__msg, 1);
+				if (__k == 1)
+					pr_info("MU5120-DIAG: bus %d ACK at 0x%02x (val 0x%02x)\n",
+						__bus, __addr, __rbuf);
+			}
+			if (__adap != client->adapter)
+				i2c_put_adapter(__adap);
+		}
+		pr_info("MU5120-DIAG: scan done\n");
+	}
+#endif
+"""
+s = s.replace(anchor, anchor + diag)
+open(p, 'w').write(s)
+PY
+  grep -q 'MU5120-DIAG' "$AUDIO/asoc/codecs/wcd9xxx-core.c" || die "诊断补丁失败"
+fi
+
 cp -f "$AUDIO/Makefile.am" "$AUDIO/Makefile"
 # Makefile.am 原本只服务于 QTI 的独立 dlkm 构建，缺少头文件搜索路径（原
 # techpack/audio/Makefile 通过 LINUXINCLUDE 注入 -I.../include/asoc 等）。
@@ -176,8 +239,10 @@ ln -sfn "$KDIR/include/soc/qcom/secure_buffer.h" "$AUDIO/include/soc/qcom/secure
 echo "[5/7] 编译 techpack/audio（sdxlemur，目标 5.4.226，non-SMP/PREEMPT）..."
 # 双保险：include 路径同时通过 KCFLAGS 传给所有子目录（含 asoc/codecs）
 AUDIO_INC="-I$AUDIO/include/asoc -I$AUDIO/include -I$AUDIO/include/uapi -I$AUDIO/include/uapi/audio"
+DIAG_CFLAG=""
+[ "$DIAG" = "1" ] && DIAG_CFLAG="-DMU5120_DIAG"
 make -C "$KDIR" "${MAKEVARS[@]}" -j"$JOBS" \
-  KCFLAGS="${KCFLAGS:--march=armv7-a -Wno-error} $AUDIO_INC" \
+  KCFLAGS="${KCFLAGS:--march=armv7-a -Wno-error} $AUDIO_INC $DIAG_CFLAG" \
   M="$AUDIO" AUDIO_ROOT="$AUDIO" UAPI_OUT="$AUDIO" MODNAME=audio \
   TARGET_SUPPORT=sdxlemur CONFIG_ARCH_SDXLEMUR=y \
   modules

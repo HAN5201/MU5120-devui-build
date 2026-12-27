@@ -50,7 +50,7 @@ jobs:
           set -o pipefail
           bash audio-dlkm/build_audio_dlkm.sh \
             --tgz ZTE_MU5120_OpenSource_code.tgz \
-            --cross arm-linux-gnueabihf- \
+            --cross arm-linux-gnueabihf- --diag \
             --jobs "$(nproc)" 2>&1 | tee audio-dlkm/build.log
 
       - name: Upload artifacts
