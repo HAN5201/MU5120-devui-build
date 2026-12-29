@@ -1,0 +1,61 @@
+name: mifi-sip-gateway
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/mifi-sip-gateway.yml"
+      - "mifi-sip/u50-sms.patch"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout this repository (patch + workflow)
+        uses: actions/checkout@v4
+
+      - name: Clone upstream mifi-sip-openwrt (kanoqwq)
+        run: |
+          git clone --depth 1 --branch main https://github.com/kanoqwq/mifi-sip-openwrt.git src
+          git -C src rev-parse HEAD | tee src-commit.txt
+
+      - name: Apply U50 (ZWRT / MU5120) patch
+        run: |
+          git -C src apply --stat ../mifi-sip/u50-sms.patch
+          git -C src apply ../mifi-sip/u50-sms.patch
+
+      - name: Go 1.27.5
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.5"
+          cache-dependency-path: src/go.sum
+
+      - name: Build armv7 static gateway
+        working-directory: src
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: arm
+          GOARM: "7"
+        run: |
+          mkdir -p ../out
+          go build -trimpath -o ../out/e5-sip-gateway ./cmd/e5-sip-gateway
+          sha256sum ../out/e5-sip-gateway | tee ../out/SHA256SUMS
+          ls -l ../out/e5-sip-gateway
+          head -c 20 ../out/e5-sip-gateway | od -An -tx1
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mifi-sip-gateway-armv7
+          retention-days: 30
+          if-no-files-found: error
+          path: |
+            out/e5-sip-gateway
+            out/SHA256SUMS
+            src-commit.txt
