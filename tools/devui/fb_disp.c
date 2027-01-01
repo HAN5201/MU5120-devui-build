@@ -71,6 +71,7 @@ struct fb_state {
 };
 
 static struct fb_state g_fb = { .fd = -1 };
+static int g_force_full = 1;   /* the first frame must overwrite any stale vendor pixels */
 
 static int xioctl(int fd, unsigned long req, void *arg)
 {
@@ -211,6 +212,12 @@ static int panel_init(drm_disp_t *d)
     g_fb.fd = fd;
     g_fb.map = (uint8_t *)map;
     g_fb.map_size = map_size;
+    /* The vendor Qt UI may have left pixels in the framebuffer (its #1a1d20
+     * background etc.). Our page is mostly pure black, and the shadow compare
+     * would skip identical black rows, so those stale pixels would stay on
+     * screen forever. Wipe the mapped buffer now and force a full first push. */
+    memset(g_fb.map, 0, g_fb.map_size);
+    msync(g_fb.map, g_fb.map_size, MS_SYNC);
     g_fb.panel_w = (int)var.xres;
     g_fb.panel_h = (int)var.yres;
     g_fb.stride = (int)fix.line_length;
@@ -352,13 +359,18 @@ void drm_disp_dirty(drm_disp_t *d, int x1, int y1, int x2, int y2)
                (size_t)(y2 - y1 + 1) * d->pitch_px * sizeof(uint16_t));
 }
 
-void drm_disp_present(drm_disp_t *d, int y1, int y2)
-{
-    if (y1 < 0) y1 = 0;
-    if (y2 >= d->height) y2 = d->height - 1;
-    if (y2 < y1)
-        return;
-    if (d->shadow) {
+  void drm_disp_present(drm_disp_t *d, int y1, int y2)
+  {
+      if (y1 < 0) y1 = 0;
+      if (y2 >= d->height) y2 = d->height - 1;
+      if (y2 < y1)
+          return;
+      if (g_force_full) {
+          g_force_full = 0;
+          drm_disp_dirty(d, 0, 0, d->width - 1, d->height - 1);
+          return;
+      }
+      if (d->shadow) {
         const size_t row = (size_t)d->pitch_px * sizeof(uint16_t);
         while (y1 <= y2 &&
                !memcmp(d->fb + (size_t)y1 * d->pitch_px,
