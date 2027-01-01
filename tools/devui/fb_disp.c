@@ -316,6 +316,12 @@ static void blit_rows(drm_disp_t *d, int y1, int y2)
     if (p2 <= p1)
         return;
 
+    /* qpic runs a double-buffered 240x640 framebuffer (two 240x320 pages).
+     * Keep BOTH pages identical: the panel can end up scanning the second
+     * page (pan/offset state differs from what fb0/pan reports), and if only
+     * page 0 is updated the screen stays frozen on a stale frame. */
+    int pages = g_fb.map_size >= (size_t)g_fb.stride * g_fb.panel_h * 2 ? 2 : 1;
+
     for (int py = p1; py < p2; py++) {
         /* canvas rows feeding this panel row (2 rows averaged) */
         int sy = (int)((long)py * d->height / g_fb.panel_h);
@@ -324,6 +330,9 @@ static void blit_rows(drm_disp_t *d, int y1, int y2)
         const uint16_t *src1 = d->fb + (size_t)sy2 * d->pitch_px;
         uint8_t *row = g_fb.map + (size_t)py * g_fb.stride;
         scale_row(src0, src1, d->width, row, g_fb.panel_w);
+        if (pages == 2)
+            memcpy(g_fb.map + (size_t)(g_fb.panel_h + py) * g_fb.stride,
+                   row, (size_t)g_fb.stride);
     }
     msync(g_fb.map, g_fb.map_size, MS_ASYNC);
 
@@ -333,10 +342,10 @@ static void blit_rows(drm_disp_t *d, int y1, int y2)
      * not). Push the same rows with pwrite() so the driver actually scans them
      * out, then keep the pan commit as a belt-and-braces refresh. */
     if (g_fb.fd >= 0) {
-        for (int py = p1; py < p2; py++) {
-            const uint8_t *row = g_fb.map + (size_t)py * g_fb.stride;
-            ssize_t n = pwrite(g_fb.fd, row, (size_t)g_fb.stride,
-                               (off_t)py * (off_t)g_fb.stride);
+        size_t page_bytes = (size_t)g_fb.stride * g_fb.panel_h;
+        for (int page = 0; page < pages; page++) {
+            ssize_t n = pwrite(g_fb.fd, g_fb.map + (size_t)page * page_bytes,
+                               page_bytes, (off_t)((size_t)page * page_bytes));
             if (n < 0)
                 break;   /* driver without pwrite support: pan commit below */
         }
