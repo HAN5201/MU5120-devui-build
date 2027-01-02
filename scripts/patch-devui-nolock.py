@@ -12,9 +12,18 @@ Usage: patch-devui-nolock.py <devui-source-root>
 
 import argparse
 import pathlib
+import re
 
-ANCHOR = "                    enter_lock(0);   /* power key locks the screen */\n"
-REPLACEMENT = "                    /* U50: power-key screen-off no longer locks the screen. */\n"
+# The power key and auto screen-off used to call enter_lock(0) right after
+# screen_off().  That leaves the device in the "hold to unlock" preview, where
+# taps and swipes are ignored until the user holds the screen for >=600 ms.
+# Remove both calls (the explicit lock_idle auto-lock remains untouched).
+POWER_LOCK_RE = re.compile(
+    r"(?mi)^([ \t]*)enter_lock\(0\);[ \t]*/\*[^\n]*power[ -]?key[^\n]*\*/[ \t]*$"
+)
+AUTOOFF_LOCK_RE = re.compile(
+    r"(?mi)^([ \t]*)enter_lock\(0\);[ \t]*/\*[^\n]*(?:auto[ -]?screen[ -]?off|auto[ -]?off)[^\n]*\*/[ \t]*$"
+)
 
 
 def main() -> None:
@@ -28,11 +37,19 @@ def main() -> None:
     if "power-key screen-off no longer locks" in text:
         print("htmlmain.c: power-key lock already removed")
         return
-    if ANCHOR not in text:
-        raise SystemExit("htmlmain.c: power-key lock anchor missing")
-    text = text.replace(ANCHOR, REPLACEMENT, 1)
+    text, power_n = POWER_LOCK_RE.subn(
+        r"\1/* U50: power-key screen-off no longer locks the screen. */", text, count=1
+    )
+    text, auto_n = AUTOOFF_LOCK_RE.subn(
+        r"\1/* U50: auto screen-off no longer locks the screen. */", text, count=1
+    )
+    if not power_n:
+        raise SystemExit("htmlmain.c: power-key enter_lock(0) anchor missing")
     path.write_text(text, encoding="utf-8")
-    print("htmlmain.c: power-key screen-off no longer locks the screen")
+    print(
+        "htmlmain.c: removed power-key lock"
+        + (" and auto-off lock" if auto_n else "")
+    )
 
 
 if __name__ == "__main__":

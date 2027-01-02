@@ -287,21 +287,36 @@ int drm_disp_init(drm_disp_t *d)
 
 /* Map canvas rows [y1,y2] to panel rows and blit with the downscale. */
 /* The qpic display engine only rescans the framebuffer after an explicit pan
- * request: plain mmap writes were visible in /dev/fb0 but the panel kept showing
- * the previous frame (or a blank/white screen after the vendor UI was killed).
- * Committing yoffset=0 on every present is cheap and makes the panel follow. */
+ * request, and it ignores a pan when yoffset does not actually change.  The
+ * qpic framebuffer has two identical 240x320 pages (240x640 total), so flip
+ * yoffset between page 0 and page 1 on every commit.  Also poke the fb0/pan
+ * sysfs node: on this driver that is the interface that reliably makes the
+ * panel rescan, and both pages carry the same pixels so the flip is invisible. */
 static void commit_panel(void)
 {
     if (g_fb.dryrun || g_fb.fd < 0 || !g_fb.map)
         return;
+    static int s_flip;
+    int yoff = s_flip ? g_fb.panel_h : 0;
+    s_flip = !s_flip;
     struct fb_var_screeninfo var;
     memset(&var, 0, sizeof var);
     if (xioctl(g_fb.fd, FBIOGET_VSCREENINFO, &var) < 0)
         return;
     var.xoffset = 0;
-    var.yoffset = 0;
+    var.yoffset = (uint32_t)yoff;
     var.activate = FB_ACTIVATE_NOW;
     (void)xioctl(g_fb.fd, FBIOPAN_DISPLAY, &var);
+    int pfd = open("/sys/class/graphics/fb0/pan", O_WRONLY);
+    if (pfd >= 0) {
+        char b[24];
+        int n = snprintf(b, sizeof b, "0,%d\n", yoff);
+        if (n > 0) {
+            ssize_t wr = write(pfd, b, (size_t)n);
+            (void)wr;
+        }
+        close(pfd);
+    }
 }
 
 static void blit_rows(drm_disp_t *d, int y1, int y2)
